@@ -50,6 +50,7 @@ from fractal_uzh_converters.yokogawa._records import (
     MeasurementChannel,
     MeasurementData,
     MeasurementDetail,
+    NonImageMeasurementRecord,
 )
 from fractal_uzh_converters.yokogawa._xml import parse_bts_xml
 from fractal_uzh_converters.yokogawa._z_processing import (
@@ -120,6 +121,57 @@ def _channel_geometries(detail: MeasurementDetail) -> list[ChannelGeometry]:
         )
         for channel in _measurement_channels(detail)
     ]
+
+
+#: How many distinct messages the skipped-records warning quotes per record type.
+_MAX_QUOTED_MESSAGES = 5
+
+#: Record types known to describe no image. Any other non-`IMG` type is flagged
+#: as unknown in the warning, in case it is a new kind of image record.
+_KNOWN_NON_IMAGE_TYPES = {"ERR"}
+
+
+def _well_name(record: NonImageMeasurementRecord) -> str | None:
+    """`A01`-style name of the record's well, or `None` if it names no valid well."""
+    row, column = record.row, record.column
+    if row is None or column is None:
+        return None
+    if not 1 <= row <= len(STANDARD_ROWS_NAMES) or column < 1:
+        return None
+    return f"{STANDARD_ROWS_NAMES[row - 1]}{column:02d}"
+
+
+def _summarise_skipped_records(records: list[NonImageMeasurementRecord]) -> str:
+    """One line per `bts:Type`: count, wells hit and the first distinct messages.
+
+    The microscope's own text (e.g. "AF Error at C14 ..." or "Acquisition Point
+    Error at A01: (-500,500)") is what tells the user why a well came out empty.
+    """
+    by_type: dict[str | None, list[NonImageMeasurementRecord]] = {}
+    for record in records:
+        by_type.setdefault(record.type, []).append(record)
+
+    lines = []
+    for record_type, group in sorted(by_type.items(), key=lambda kv: str(kv[0])):
+        label = "no bts:Type" if record_type is None else f"bts:Type='{record_type}'"
+        if record_type not in _KNOWN_NON_IMAGE_TYPES:
+            label += " (unknown record type; please report it if it holds images)"
+        names = [_well_name(r) for r in group]
+        wells = sorted({name for name in names if name is not None})
+        noun = "well" if len(wells) == 1 else "wells"
+        where = f"{noun} {', '.join(wells)}" if wells else "no well"
+        without_well = names.count(None)
+        if wells and without_well:
+            where += f", and {without_well} record(s) with no well"
+        messages = list(dict.fromkeys(r.value.strip() for r in group if r.value))
+        quoted = "; ".join(repr(m) for m in messages[:_MAX_QUOTED_MESSAGES])
+        if len(messages) > _MAX_QUOTED_MESSAGES:
+            quoted += f"; ... ({len(messages) - _MAX_QUOTED_MESSAGES} more)"
+        line = f"  {label}: {len(group)} record(s) at {where}"
+        if quoted:
+            line += f". Messages: {quoted}"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _get_z_spacing(images: list[ImageMeasurementRecord]) -> float:
@@ -309,21 +361,22 @@ def parse_yokogawa_metadata(
         else [data.measurement_record]
     )
 
-    # `bts:Type="ERR"` records — autofocus failures — describe no image. Dropped in
-    # one pass so a plate-wide focus failure warns once, not hundreds of times.
+    # Records that are not images — `bts:Type="ERR"` autofocus or acquisition
+    # point failures, or a type never seen — are dropped in one pass, so a
+    # plate-wide failure warns once, not hundreds of times.
     all_image_records = [r for r in records if isinstance(r, ImageMeasurementRecord)]
-    skipped = len(records) - len(all_image_records)
-    if skipped:
+    skipped_records = [r for r in records if isinstance(r, NonImageMeasurementRecord)]
+    if skipped_records:
         warnings.warn(
-            f"Skipping {skipped} error record(s) (bts:Type='ERR') in "
-            f"{acquisition_dir}.",
+            f"Skipping {len(skipped_records)} record(s) that are not images in "
+            f"{acquisition_dir}:\n{_summarise_skipped_records(skipped_records)}",
             SourceMetadataWarning,
             stacklevel=2,
         )
     if not all_image_records:
         raise ValueError(
             f"No image measurement records found in {acquisition_dir}: "
-            f"all {skipped} record(s) are errors."
+            f"none of its {len(skipped_records)} record(s) is an image."
         )
 
     # Group images by z_type, well (row, column), and field of view

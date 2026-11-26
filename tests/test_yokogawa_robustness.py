@@ -257,14 +257,38 @@ ERROR_RECORDS = (
     "AF Error at N09 No. 0 (SAMPLE_PLATE_000000_000000)</bts:MeasurementRecord>\n"
 )
 
+# A CellVoyager acquisition point failure: not even `bts:X`/`bts:Y`, the stage
+# position being only in the message text.
+ACQUISITION_POINT_ERROR_RECORDS = (
+    '<bts:MeasurementRecord bts:Type="ERR" bts:Time="2026-11-25T13:48:04.862+01:00"'
+    ' bts:Column="1" bts:Row="1" bts:TimePoint="1" bts:TimelineIndex="1">'
+    "Acquisition Point Error at A01: (-500,500)</bts:MeasurementRecord>\n"
+    '<bts:MeasurementRecord bts:Type="ERR" bts:Time="2026-11-25T13:48:04.914+01:00"'
+    ' bts:Column="2" bts:Row="1" bts:TimePoint="1" bts:TimelineIndex="1">'
+    "Acquisition Point Error at A02: (-500,500)</bts:MeasurementRecord>\n"
+)
 
-def _add_error_records(acquisition_dir: Path) -> None:
-    """Append the two ERR records of issue #41 to a copied `.mlf`."""
+#: Each kind of ERR record seen in the wild, with the wells it names.
+ERROR_RECORD_KINDS = pytest.mark.parametrize(
+    "error_records, wells",
+    [
+        pytest.param(ERROR_RECORDS, ("C14", "N09"), id="autofocus"),
+        pytest.param(
+            ACQUISITION_POINT_ERROR_RECORDS, ("A01", "A02"), id="acquisition-point"
+        ),
+    ],
+)
+
+
+def _add_error_records(
+    acquisition_dir: Path, error_records: str = ERROR_RECORDS
+) -> None:
+    """Append ERR records (by default those of issue #41) to a copied `.mlf`."""
     mlf = acquisition_dir / "MeasurementData.mlf"
     text = mlf.read_text(encoding="utf-8")
     closing = "</bts:MeasurementData>"
     assert closing in text, "fixture has no closing <bts:MeasurementData>"
-    mlf.write_text(text.replace(closing, ERROR_RECORDS + closing), encoding="utf-8")
+    mlf.write_text(text.replace(closing, error_records + closing), encoding="utf-8")
 
 
 def _drop_image_records(acquisition_dir: Path) -> None:
@@ -276,6 +300,7 @@ def _drop_image_records(acquisition_dir: Path) -> None:
     mlf.write_text("".join(kept), encoding="utf-8")
 
 
+@ERROR_RECORD_KINDS
 @BOTH_CONVERTERS
 def test_error_records_are_skipped(
     tmp_path: Path,
@@ -284,11 +309,14 @@ def test_error_records_are_skipped(
     model_cls,
     parse_fn,
     model_kwargs: dict,
+    error_records: str,
+    wells: tuple[str, ...],
 ):
     """An ERR record must be dropped, not fail the whole acquisition (#41).
 
     `bts:FieldIndex` used to be required on the shared record base, so a single
-    autofocus failure made the `.mlf` unparsable in both converters.
+    autofocus failure made the `.mlf` unparsable in both converters; and
+    `bts:X`/`bts:Y` were, which an acquisition point error does not carry.
     """
 
     def parse(acquisition_dir: Path):
@@ -304,7 +332,7 @@ def test_error_records_are_skipped(
     assert baseline, "fixture parses to nothing; there is nothing to compare against"
 
     acquisition_dir = _copy_acquisition(fixture, tmp_path)
-    _add_error_records(acquisition_dir)
+    _add_error_records(acquisition_dir, error_records)
     tiled_images = parse(acquisition_dir)
 
     # ERR records describe no image, so the output must be untouched by them.
@@ -314,6 +342,7 @@ def test_error_records_are_skipped(
     )
 
 
+@ERROR_RECORD_KINDS
 @BOTH_CONVERTERS
 def test_error_records_warn_once_per_acquisition(
     tmp_path: Path,
@@ -322,14 +351,17 @@ def test_error_records_warn_once_per_acquisition(
     model_cls,
     parse_fn,
     model_kwargs: dict,
+    error_records: str,
+    wells: tuple[str, ...],
 ):
     """Two skipped records, one warning — not one warning per record.
 
     A plate-wide autofocus failure produces hundreds of ERR records, so the
-    count is reported once for the acquisition.
+    count is reported once for the acquisition, with the wells hit and the
+    microscope's own messages.
     """
     acquisition_dir = _copy_acquisition(fixture, tmp_path)
-    _add_error_records(acquisition_dir)
+    _add_error_records(acquisition_dir, error_records)
 
     with pytest.warns(SourceMetadataWarning) as raised:
         parse_fn(
@@ -341,8 +373,34 @@ def test_error_records_warn_once_per_acquisition(
 
     reported = [str(w.message) for w in raised if "bts:Type='ERR'" in str(w.message)]
     assert len(reported) == 1, "expected exactly one warning, per acquisition"
-    assert "2" in reported[0], "the warning must carry the count"
+    assert "Skipping 2 record(s)" in reported[0], "must carry the count"
     assert str(acquisition_dir) in reported[0]
+    for well in wells:
+        assert well in reported[0], f"the warning must name well {well}"
+        assert f"Error at {well}" in reported[0], "must quote the messages"
+
+
+def test_image_record_validation_reports_its_own_kind_only():
+    """A malformed image record is checked against the image model alone.
+
+    With an undiscriminated union, one bad record reported the missing fields of
+    every member of the union, burying the one that mattered.
+    """
+    from pydantic import ValidationError
+
+    from fractal_uzh_converters.yokogawa._records import MeasurementData
+
+    with pytest.raises(ValidationError) as raised:
+        MeasurementData(
+            xmlns={},
+            Version="1.0",
+            MeasurementRecord=[{"Type": "IMG", "Column": "1"}],
+        )
+    # The list branch of `measurement_record`; the bare-record branch fails too.
+    list_errors = [e["loc"] for e in raised.value.errors() if 0 in e["loc"]]
+    assert list_errors, "expected the record to fail validation"
+    assert all("IMG" in loc for loc in list_errors)
+    assert not any("other" in loc for loc in list_errors)
 
 
 @BOTH_CONVERTERS
@@ -370,3 +428,103 @@ def test_all_error_mlf_raises(
             ),
             converter_options=converter_options,
         )
+
+
+def test_skipped_record_summary_caps_quoted_messages():
+    """A plate-edge failure (31 wells in the wild) quotes five messages, not 31.
+
+    Every well is still named: that list is what the user acts on.
+    """
+    from fractal_uzh_converters.yokogawa._parse import _summarise_skipped_records
+    from fractal_uzh_converters.yokogawa._records import NonImageMeasurementRecord
+
+    records = [
+        NonImageMeasurementRecord(
+            Type="ERR",
+            Row="1",
+            Column=str(column),
+            Value=f"Acquisition Point Error at A{column:02d}: (-500,500)",
+        )
+        for column in range(1, 13)
+    ]
+    summary = _summarise_skipped_records(records)
+
+    assert all(f"A{column:02d}" in summary for column in range(1, 13))
+    assert summary.count("Acquisition Point Error") == 5
+    assert "(7 more)" in summary
+    assert "unknown record type" not in summary, "ERR is a known type"
+
+
+def _record(attributes: str, message: str) -> str:
+    """One `<bts:MeasurementRecord>` line with the given raw attributes."""
+    return f"<bts:MeasurementRecord {attributes}>{message}</bts:MeasurementRecord>\n"
+
+
+#: Non-image records outside what the instruments have been seen to write. Each
+#: must be skipped with a warning, never fail the acquisition.
+UNUSUAL_RECORDS = pytest.mark.parametrize(
+    "record, expected",
+    [
+        pytest.param(
+            _record('bts:Type="ERR" bts:Time="2026-01-01T00:00:00"', "Stage error"),
+            ["bts:Type='ERR'", "no well", "'Stage error'"],
+            id="plate-level-err",
+        ),
+        pytest.param(
+            _record(
+                'bts:Type="WRN" bts:Column="3" bts:Row="2" bts:TimePoint="1"'
+                ' bts:TimelineIndex="1"',
+                "Low light",
+            ),
+            ["bts:Type='WRN'", "unknown record type", "well B03", "'Low light'"],
+            id="unknown-type",
+        ),
+        pytest.param(
+            _record('bts:Column="1" bts:Row="1"', "Untyped"),
+            ["no bts:Type", "unknown record type", "well A01"],
+            id="missing-type",
+        ),
+        pytest.param(
+            _record('bts:Type="ERR" bts:Column="" bts:Row="0"', ""),
+            ["bts:Type='ERR'", "no well"],
+            id="unusable-well",
+        ),
+    ],
+)
+
+
+@UNUSUAL_RECORDS
+@BOTH_CONVERTERS
+def test_unusual_non_image_records_are_skipped(
+    tmp_path: Path,
+    converter_options,
+    fixture: Path,
+    model_cls,
+    parse_fn,
+    model_kwargs: dict,
+    record: str,
+    expected: list[str],
+):
+    """A non-image record is only reported, whatever it carries or lacks."""
+
+    def parse(acquisition_dir: Path):
+        return parse_fn(
+            acquisition_model=model_cls(
+                path=str(acquisition_dir), acquisition_id=0, **model_kwargs
+            ),
+            converter_options=converter_options,
+        )
+
+    baseline = parse(fixture)
+    acquisition_dir = _copy_acquisition(fixture, tmp_path)
+    _add_error_records(acquisition_dir, record)
+
+    with pytest.warns(SourceMetadataWarning) as raised:
+        tiled_images = parse(acquisition_dir)
+
+    assert len(tiled_images) == len(baseline)
+    reported = [str(w.message) for w in raised if "not images" in str(w.message)]
+    assert len(reported) == 1
+    assert "Skipping 1 record(s)" in reported[0]
+    for fragment in expected:
+        assert fragment in reported[0]

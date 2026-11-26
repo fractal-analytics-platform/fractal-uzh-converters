@@ -71,6 +71,8 @@ CustomTiff; Yokogawa plates change in channel labels, plate suffixes and vendor 
   value counts timelines, so it left leading frames empty.
 - Yokogawa: a `bts:Type="ERR"` record no longer makes the whole `.mlf` unparsable. Such
   records are skipped, with one warning per acquisition (#41).
+- Yokogawa: any `.mlf` record that is not an image (ERR without `bts:X`/`bts:Y`, without a
+  well, or an unknown `bts:Type`) is skipped with a warning naming wells and messages (#67).
 - Yokogawa: warn when the `.mrf` channels disagree on pixel size or frame size — channel
   1's geometry is applied to all of them.
 - CQ3K: a single-record `.mlf` now converts, and unknown `bts:` attributes are ignored
