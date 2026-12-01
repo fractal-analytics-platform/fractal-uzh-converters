@@ -123,29 +123,28 @@ def _channel_geometries(detail: MeasurementDetail) -> list[ChannelGeometry]:
     ]
 
 
-#: How many distinct messages the skipped-records warning quotes per record type.
-_MAX_QUOTED_MESSAGES = 5
+#: How many skipped records the warning quotes in full per record type.
+_MAX_QUOTED_RECORDS = 5
 
 #: Record types known to describe no image. Any other non-`IMG` type is flagged
 #: as unknown in the warning, in case it is a new kind of image record.
 _KNOWN_NON_IMAGE_TYPES = {"ERR"}
 
 
-def _well_name(record: NonImageMeasurementRecord) -> str | None:
-    """`A01`-style name of the record's well, or `None` if it names no valid well."""
-    row, column = record.row, record.column
-    if row is None or column is None:
-        return None
-    if not 1 <= row <= len(STANDARD_ROWS_NAMES) or column < 1:
-        return None
-    return f"{STANDARD_ROWS_NAMES[row - 1]}{column:02d}"
+def _render_skipped_record(record: NonImageMeasurementRecord) -> str:
+    """The record's attributes and message text, verbatim, as `Key='value'` pairs."""
+    extras = record.model_extra or {}
+    if not extras:
+        return "(no attributes)"
+    return ", ".join(f"{key}={value!r}" for key, value in extras.items())
 
 
 def _summarise_skipped_records(records: list[NonImageMeasurementRecord]) -> str:
-    """One line per `bts:Type`: count, wells hit and the first distinct messages.
+    """One line per `bts:Type`: the count and the first records, quoted verbatim.
 
     The microscope's own text (e.g. "AF Error at C14 ..." or "Acquisition Point
-    Error at A01: (-500,500)") is what tells the user why a well came out empty.
+    Error at A01: (-500,500)") is what tells the user why a well came out empty,
+    and the raw attributes are what tells us whether an unknown type holds images.
     """
     by_type: dict[str | None, list[NonImageMeasurementRecord]] = {}
     for record in records:
@@ -156,21 +155,15 @@ def _summarise_skipped_records(records: list[NonImageMeasurementRecord]) -> str:
         label = "no bts:Type" if record_type is None else f"bts:Type='{record_type}'"
         if record_type not in _KNOWN_NON_IMAGE_TYPES:
             label += " (unknown record type; please report it if it holds images)"
-        names = [_well_name(r) for r in group]
-        wells = sorted({name for name in names if name is not None})
-        noun = "well" if len(wells) == 1 else "wells"
-        where = f"{noun} {', '.join(wells)}" if wells else "no well"
-        without_well = names.count(None)
-        if wells and without_well:
-            where += f", and {without_well} record(s) with no well"
-        messages = list(dict.fromkeys(r.value.strip() for r in group if r.value))
-        quoted = "; ".join(repr(m) for m in messages[:_MAX_QUOTED_MESSAGES])
-        if len(messages) > _MAX_QUOTED_MESSAGES:
-            quoted += f"; ... ({len(messages) - _MAX_QUOTED_MESSAGES} more)"
-        line = f"  {label}: {len(group)} record(s) at {where}"
-        if quoted:
-            line += f". Messages: {quoted}"
-        lines.append(line)
+        quoted = "; ".join(
+            _render_skipped_record(r) for r in group[:_MAX_QUOTED_RECORDS]
+        )
+        if len(group) > _MAX_QUOTED_RECORDS:
+            quoted = (
+                f"First {_MAX_QUOTED_RECORDS}: {quoted}; "
+                f"... ({len(group) - _MAX_QUOTED_RECORDS} more)"
+            )
+        lines.append(f"  {label}: {len(group)} record(s). {quoted}")
     return "\n".join(lines)
 
 

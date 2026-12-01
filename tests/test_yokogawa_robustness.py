@@ -12,11 +12,17 @@ import warnings
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from fractal_uzh_converters.common import GeometryWarning, SourceMetadataWarning
 from fractal_uzh_converters.yokogawa._channels import (
     ChannelGeometry,
     warn_on_channel_geometry_mismatch,
+)
+from fractal_uzh_converters.yokogawa._parse import _summarise_skipped_records
+from fractal_uzh_converters.yokogawa._records import (
+    MeasurementData,
+    NonImageMeasurementRecord,
 )
 from fractal_uzh_converters.yokogawa.cellvoyager._utils import (
     CellVoyagerAcquisitionModel,
@@ -315,8 +321,8 @@ def test_error_records_are_skipped(
     """An ERR record must be dropped, not fail the whole acquisition (#41).
 
     `bts:FieldIndex` used to be required on the shared record base, so a single
-    autofocus failure made the `.mlf` unparsable in both converters; and
-    `bts:X`/`bts:Y` were, which an acquisition point error does not carry.
+    autofocus failure made the `.mlf` unparsable in both converters. So were
+    `bts:X`/`bts:Y`, which an acquisition point error does not carry (#67).
     """
 
     def parse(acquisition_dir: Path):
@@ -386,10 +392,6 @@ def test_image_record_validation_reports_its_own_kind_only():
     With an undiscriminated union, one bad record reported the missing fields of
     every member of the union, burying the one that mattered.
     """
-    from pydantic import ValidationError
-
-    from fractal_uzh_converters.yokogawa._records import MeasurementData
-
     with pytest.raises(ValidationError) as raised:
         MeasurementData(
             xmlns={},
@@ -430,14 +432,11 @@ def test_all_error_mlf_raises(
         )
 
 
-def test_skipped_record_summary_caps_quoted_messages():
-    """A plate-edge failure (31 wells in the wild) quotes five messages, not 31.
+def test_skipped_record_summary_caps_quoted_records():
+    """A plate-edge failure (31 wells in the wild) quotes five records, not 31.
 
-    Every well is still named: that list is what the user acts on.
+    The count still covers every record, and the quoted ones are verbatim.
     """
-    from fractal_uzh_converters.yokogawa._parse import _summarise_skipped_records
-    from fractal_uzh_converters.yokogawa._records import NonImageMeasurementRecord
-
     records = [
         NonImageMeasurementRecord(
             Type="ERR",
@@ -449,8 +448,9 @@ def test_skipped_record_summary_caps_quoted_messages():
     ]
     summary = _summarise_skipped_records(records)
 
-    assert all(f"A{column:02d}" in summary for column in range(1, 13))
+    assert "12 record(s)" in summary
     assert summary.count("Acquisition Point Error") == 5
+    assert "Row='1', Column='1', Value='Acquisition Point Error at A01" in summary
     assert "(7 more)" in summary
     assert "unknown record type" not in summary, "ERR is a known type"
 
@@ -467,7 +467,7 @@ UNUSUAL_RECORDS = pytest.mark.parametrize(
     [
         pytest.param(
             _record('bts:Type="ERR" bts:Time="2026-01-01T00:00:00"', "Stage error"),
-            ["bts:Type='ERR'", "no well", "'Stage error'"],
+            ["bts:Type='ERR'", "Time='2026-01-01T00:00:00'", "Value='Stage error'"],
             id="plate-level-err",
         ),
         pytest.param(
@@ -476,18 +476,35 @@ UNUSUAL_RECORDS = pytest.mark.parametrize(
                 ' bts:TimelineIndex="1"',
                 "Low light",
             ),
-            ["bts:Type='WRN'", "unknown record type", "well B03", "'Low light'"],
+            [
+                "bts:Type='WRN'",
+                "unknown record type",
+                "Column='3', Row='2'",
+                "Value='Low light'",
+            ],
             id="unknown-type",
         ),
         pytest.param(
             _record('bts:Column="1" bts:Row="1"', "Untyped"),
-            ["no bts:Type", "unknown record type", "well A01"],
+            ["no bts:Type", "unknown record type", "Column='1', Row='1'"],
             id="missing-type",
         ),
         pytest.param(
             _record('bts:Type="ERR" bts:Column="" bts:Row="0"', ""),
-            ["bts:Type='ERR'", "no well"],
+            ["bts:Type='ERR'", "Column='', Row='0'"],
             id="unusable-well",
+        ),
+        # `xmltodict` gives `None` for an empty record and a bare `str` for one
+        # that is text only, rather than a dict of attributes.
+        pytest.param(
+            "<bts:MeasurementRecord/>\n",
+            ["no bts:Type", "unknown record type", "(no attributes)"],
+            id="empty-record",
+        ),
+        pytest.param(
+            "<bts:MeasurementRecord>Bare text</bts:MeasurementRecord>\n",
+            ["no bts:Type", "unknown record type", "Value='Bare text'"],
+            id="text-only-record",
         ),
     ],
 )

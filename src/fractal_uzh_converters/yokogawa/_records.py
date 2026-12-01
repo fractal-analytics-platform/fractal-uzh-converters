@@ -12,11 +12,11 @@ from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
-    BeforeValidator,
     ConfigDict,
     Discriminator,
     Field,
     Tag,
+    model_validator,
 )
 from pydantic.alias_generators import to_pascal
 
@@ -63,35 +63,31 @@ class ImageMeasurementRecord(Base):
     partial_tile_index: int | None = None
 
 
-def _int_or_none(value: Any) -> int | None:
-    """An integer attribute, or `None` when it is absent or not a number."""
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-_LenientInt = Annotated[int | None, BeforeValidator(_int_or_none)]
-
-
-class NonImageMeasurementRecord(Base):
+class NonImageMeasurementRecord(BaseModel):
     """Any record that is not an image: `bts:Type="ERR"`, or a type never seen.
 
     It describes no image, so it is only skipped and reported, never converted.
-    Hence every field is optional: the ERR records seen so far already disagree
-    on which attributes they carry (an autofocus failure has no
-    `bts:FieldIndex` (#41), an "Acquisition Point Error" no `bts:X`/`bts:Y`), and
-    one record outside what we have seen must not make the whole `.mlf`
-    unparsable.
+    Hence nothing but `bts:Type` is modelled: every other attribute, and the
+    message text (`Value`), is kept verbatim in `model_extra` for the warning.
+    The ERR records seen so far already disagree on which attributes they carry
+    (an autofocus failure has no `bts:FieldIndex` (#41), an "Acquisition Point
+    Error" no `bts:X`/`bts:Y` (#67)), and one record outside what we have seen
+    must not make the whole `.mlf` unparsable.
     """
 
-    type: str | None = None
-    time: str | None = None
-    column: _LenientInt = None
-    row: _LenientInt = None
-    time_point: _LenientInt = None
-    timeline_index: _LenientInt = None
-    value: str = ""
+    model_config = ConfigDict(extra="allow")
+
+    type: str | None = Field(default=None, alias="Type")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_attribute_less_records(cls, data: Any) -> Any:
+        """`xmltodict` gives `None` for an empty record and a `str` for bare text."""
+        if data is None:
+            return {}
+        if isinstance(data, str):
+            return {"Value": data}
+        return data
 
 
 def _record_kind(record: Any) -> str:
