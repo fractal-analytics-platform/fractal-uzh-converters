@@ -50,6 +50,7 @@ from fractal_uzh_converters.yokogawa._records import (
     MeasurementChannel,
     MeasurementData,
     MeasurementDetail,
+    NonImageMeasurementRecord,
 )
 from fractal_uzh_converters.yokogawa._xml import parse_bts_xml
 from fractal_uzh_converters.yokogawa._z_processing import (
@@ -120,6 +121,50 @@ def _channel_geometries(detail: MeasurementDetail) -> list[ChannelGeometry]:
         )
         for channel in _measurement_channels(detail)
     ]
+
+
+#: How many skipped records the warning quotes in full per record type.
+_MAX_QUOTED_RECORDS = 5
+
+#: Record types known to describe no image. Any other non-`IMG` type is flagged
+#: as unknown in the warning, in case it is a new kind of image record.
+_KNOWN_NON_IMAGE_TYPES = {"ERR"}
+
+
+def _render_skipped_record(record: NonImageMeasurementRecord) -> str:
+    """The record's attributes and message text, verbatim, as `Key='value'` pairs."""
+    extras = record.model_extra or {}
+    if not extras:
+        return "(no attributes)"
+    return ", ".join(f"{key}={value!r}" for key, value in extras.items())
+
+
+def _summarise_skipped_records(records: list[NonImageMeasurementRecord]) -> str:
+    """One line per `bts:Type`: the count and the first records, quoted verbatim.
+
+    The microscope's own text (e.g. "AF Error at C14 ..." or "Acquisition Point
+    Error at A01: (-500,500)") is what tells the user why a well came out empty,
+    and the raw attributes are what tells us whether an unknown type holds images.
+    """
+    by_type: dict[str | None, list[NonImageMeasurementRecord]] = {}
+    for record in records:
+        by_type.setdefault(record.type, []).append(record)
+
+    lines = []
+    for record_type, group in sorted(by_type.items(), key=lambda kv: str(kv[0])):
+        label = "no bts:Type" if record_type is None else f"bts:Type='{record_type}'"
+        if record_type not in _KNOWN_NON_IMAGE_TYPES:
+            label += " (unknown record type; please report it if it holds images)"
+        quoted = "; ".join(
+            _render_skipped_record(r) for r in group[:_MAX_QUOTED_RECORDS]
+        )
+        if len(group) > _MAX_QUOTED_RECORDS:
+            quoted = (
+                f"First {_MAX_QUOTED_RECORDS}: {quoted}; "
+                f"... ({len(group) - _MAX_QUOTED_RECORDS} more)"
+            )
+        lines.append(f"  {label}: {len(group)} record(s). {quoted}")
+    return "\n".join(lines)
 
 
 def _get_z_spacing(images: list[ImageMeasurementRecord]) -> float:
@@ -309,21 +354,22 @@ def parse_yokogawa_metadata(
         else [data.measurement_record]
     )
 
-    # `bts:Type="ERR"` records — autofocus failures — describe no image. Dropped in
-    # one pass so a plate-wide focus failure warns once, not hundreds of times.
+    # Records that are not images — `bts:Type="ERR"` autofocus or acquisition
+    # point failures, or a type never seen — are dropped in one pass, so a
+    # plate-wide failure warns once, not hundreds of times.
     all_image_records = [r for r in records if isinstance(r, ImageMeasurementRecord)]
-    skipped = len(records) - len(all_image_records)
-    if skipped:
+    skipped_records = [r for r in records if isinstance(r, NonImageMeasurementRecord)]
+    if skipped_records:
         warnings.warn(
-            f"Skipping {skipped} error record(s) (bts:Type='ERR') in "
-            f"{acquisition_dir}.",
+            f"Skipping {len(skipped_records)} record(s) that are not images in "
+            f"{acquisition_dir}:\n{_summarise_skipped_records(skipped_records)}",
             SourceMetadataWarning,
             stacklevel=2,
         )
     if not all_image_records:
         raise ValueError(
             f"No image measurement records found in {acquisition_dir}: "
-            f"all {skipped} record(s) are errors."
+            f"none of its {len(skipped_records)} record(s) is an image."
         )
 
     # Group images by z_type, well (row, column), and field of view

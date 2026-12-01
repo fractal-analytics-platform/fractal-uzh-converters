@@ -8,9 +8,16 @@ of them is read anywhere.
 Adapted from https://github.com/fmi-faim/cellvoyager-types
 """
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    Tag,
+    model_validator,
+)
 from pydantic.alias_generators import to_pascal
 
 
@@ -25,21 +32,8 @@ class Base(BaseModel):
     )
 
 
-class MeasurementRecordBase(Base):
-    """Base class for measurement records."""
-
-    time: str
-    column: int
-    row: int
-    time_point: int
-    timeline_index: int
-    x: float
-    y: float
-    value: str
-
-
-class ImageMeasurementRecord(MeasurementRecordBase):
-    """Image measurement record.
+class ImageMeasurementRecord(Base):
+    """Image measurement record (`bts:Type="IMG"`), validated strictly.
 
     The fields below `z_index` are written by CQ3K and absent from a CellVoyager
     `.mlf`, except `z_image_processing`: both instruments tag a projection with
@@ -47,6 +41,14 @@ class ImageMeasurementRecord(MeasurementRecordBase):
     """
 
     type: Literal["IMG"]
+    time: str
+    column: int
+    row: int
+    time_point: int
+    timeline_index: int
+    value: str
+    x: float
+    y: float
     field_index: int
     tile_x_index: int | None = None
     tile_y_index: int | None = None
@@ -61,29 +63,59 @@ class ImageMeasurementRecord(MeasurementRecordBase):
     partial_tile_index: int | None = None
 
 
-class ErrorMeasurementRecord(MeasurementRecordBase):
-    """Error measurement record.
+class NonImageMeasurementRecord(BaseModel):
+    """Any record that is not an image: `bts:Type="ERR"`, or a type never seen.
 
-    An autofocus failure carries no `bts:FieldIndex`, which is why that field sits
-    on `ImageMeasurementRecord` rather than the base (#41).
+    It describes no image, so it is only skipped and reported, never converted.
+    Hence nothing but `bts:Type` is modelled: every other attribute, and the
+    message text (`Value`), is kept verbatim in `model_extra` for the warning.
+    The ERR records seen so far already disagree on which attributes they carry
+    (an autofocus failure has no `bts:FieldIndex` (#41), an "Acquisition Point
+    Error" no `bts:X`/`bts:Y` (#67)), and one record outside what we have seen
+    must not make the whole `.mlf` unparsable.
     """
 
-    type: Literal["ERR"]
+    model_config = ConfigDict(extra="allow")
+
+    type: str | None = Field(default=None, alias="Type")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_attribute_less_records(cls, data: Any) -> Any:
+        """`xmltodict` gives `None` for an empty record and a `str` for bare text."""
+        if data is None:
+            return {}
+        if isinstance(data, str):
+            return {"Value": data}
+        return data
+
+
+def _record_kind(record: Any) -> str:
+    """Route `IMG` records to the strict model and everything else to the lenient."""
+    if isinstance(record, dict):
+        record_type = record.get("Type")
+    else:
+        record_type = getattr(record, "type", None)
+    return "IMG" if record_type == "IMG" else "other"
+
+
+#: Dispatch on `bts:Type`, so a malformed image record reports its own errors
+#: only, and a record that is not an image is never checked as one.
+MeasurementRecord = Annotated[
+    Annotated[ImageMeasurementRecord, Tag("IMG")]
+    | Annotated[NonImageMeasurementRecord, Tag("other")],
+    Discriminator(_record_kind),
+]
 
 
 class MeasurementData(Base):
-    """Measurement data containing image and error records."""
+    """Measurement data: image records, and records that are not images."""
 
     xmlns: Annotated[dict, Field(alias="xmlns")]
     version: Literal["1.0"]
     # `xmltodict` collapses a lone `<bts:MeasurementRecord>` to a bare dict, so a
     # single-record acquisition has to be accepted here and normalised by the caller.
-    measurement_record: (
-        list[ImageMeasurementRecord | ErrorMeasurementRecord]
-        | ImageMeasurementRecord
-        | ErrorMeasurementRecord
-        | None
-    ) = None
+    measurement_record: list[MeasurementRecord] | MeasurementRecord | None = None
 
 
 class MeasurementSamplePlate(Base):
